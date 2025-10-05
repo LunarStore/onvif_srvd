@@ -1,0 +1,1109 @@
+#include <arpa/inet.h>
+
+#include <stdlib.h> // defines getenv in POSIX
+#include <sstream>
+#include <iomanip>
+
+#include "service_context.h"
+#include "utils.h"
+#include "smacros.h"
+
+#include "soapStub.h"
+
+
+ServiceContext::ServiceContext():
+    port     ( 1000    ),
+    user     ( "admin" ),
+    password ( "admin" ),
+
+
+    //Device Information
+    manufacturer     ( "Manufacturer"   ),
+    model            ( "Model"          ),
+    firmware_version ( "FirmwareVersion"),
+    serial_number    ( "SerialNumber"   ),
+    hardware_id      ( "HardwareId"     ),
+
+    scopes({"onvif://www.onvif.org/name/TestDev", "onvif://www.onvif.org/Profile/S"}),
+    //private
+    tz_format(TZ_UTC_OFFSET)
+{
+    StreamProfile profile_concat;
+
+    profile_concat.set_name(STREAM_TYPE_DUAL_SPECTRUM_STR);
+    profile_concat.set_width("1280");
+    profile_concat.set_height("512");
+    profile_concat.set_url("rtsp://%s/live/substream");
+    profile_concat.set_type("H264");
+    add_profile(profile_concat);
+
+    StreamProfile profile_fuse;
+    profile_fuse.set_name(STREAM_TYPE_ULTRA_WIDE_SPECTRUM);
+    profile_fuse.set_width("1920");
+    profile_fuse.set_height("1080");
+    profile_fuse.set_url("rtsp://%s/live/mainstream");
+    profile_fuse.set_type("H264");
+    add_profile(profile_fuse);
+
+}
+
+
+
+std::string ServiceContext::get_time_zone() const
+{
+    #define HH_FORMAT   std::setfill('0') << std::internal << std::setw(3) << std::showpos
+    #define MM_FORMAT   ':' << std::setw(2) << std::noshowpos
+
+    std::ostringstream res;
+    char* TZ_env;
+    const time_t  timestamp = time(nullptr);
+    struct tm    *now       = localtime(&timestamp);
+
+
+    //global var timezone is not adjusted for daylight saving!
+    //In GNU programs it is better to use tm_gmtoff, since it contains the correct
+    //offset even when it is not the latest one.
+    int hh = now->tm_gmtoff/3600;
+    int mm = abs(now->tm_gmtoff%60);
+
+    switch (tz_format)
+    {
+        case TZ_UTC_OFFSET:
+            res << HH_FORMAT << hh << MM_FORMAT << mm;
+            return res.str();
+
+
+        case TZ_GMT_OFFSET:
+            res << HH_FORMAT << -hh << MM_FORMAT << mm;
+            return res.str();
+
+
+        case TZ_UTC:
+            res << "UTC" << HH_FORMAT << hh << MM_FORMAT << mm;
+            return res.str();
+
+
+        case TZ_GMT:
+            res << "GMT" << HH_FORMAT << -hh << MM_FORMAT << mm;
+            return res.str();
+
+
+        case TZ_ENV:
+            TZ_env = getenv("TZ");
+            return (TZ_env ? TZ_env : "UTC+00");
+
+
+        default:
+            TZ_env = getenv("TZ_ONVIF");
+            return (TZ_env ? TZ_env : "UTC+00");
+    }
+
+    //Note: for GMT sign
+    //According to the definition, GMT and UTC mean the same thing!
+    //But when offsets are specified, the sign of the GMT is inverted!
+    //This feature is described here: https://en.wikipedia.org/wiki/Tz_database#Area
+}
+
+
+
+tt__SystemDateTime* ServiceContext::get_SystemDateAndTime(struct soap* soap)
+{
+    const time_t  timestamp = time(nullptr);
+    struct tm    *time_info = localtime(&timestamp);
+
+    auto res = soap_new_req_tt__SystemDateTime(soap,
+                                               tt__SetDateTimeType::Manual,
+                                               (time_info->tm_isdst > 0));
+
+    if(res)
+    {
+        res->TimeZone      = soap_new_req_tt__TimeZone(soap, get_time_zone());
+        res->LocalDateTime = get_DateTime(soap, time_info);
+        res->UTCDateTime   = get_DateTime(soap, gmtime(&timestamp));
+    }
+
+    return res;
+
+    //About tm_isdst see https://man7.org/linux/man-pages//man3/ctime.3.html
+}
+
+int ServiceContext::set_SystemDateAndTime(int year, int month, int day, int hour, int minute, int second, bool isdst) {
+    struct timeval tv;
+    struct tm timeinfo;
+
+    // 填充时间信息
+    timeinfo.tm_year = year - 1900; // 年份从1900开始
+    timeinfo.tm_mon = month - 1;    // 月份从0开始
+    timeinfo.tm_mday = day;
+    timeinfo.tm_hour = hour;
+    timeinfo.tm_min = minute;
+    timeinfo.tm_sec = second;
+    timeinfo.tm_isdst = (isdst == true) ? 1 : 0;          // 不使用夏令时
+
+    // 转换为 time_t（UTC 时间戳）
+    time_t utcTime = timegm(&timeinfo);
+    if (utcTime == -1) {
+        ERROR_MSG("Failed to convert time to UTC.\n");
+        return -1;
+    }
+
+    // 设置 timeval 结构体
+    tv.tv_sec = utcTime;  // 秒
+    tv.tv_usec = 0;       // 微秒
+
+    // 调用 settimeofday 设置系统时间
+    if (settimeofday(&tv, NULL) < 0) {
+        ERROR_MSG("settimeofday failed\n");
+        return -1;
+    }
+    int ret = system("hwclock -w -u");
+    if (ret < 0) {
+        ERROR_MSG("exec cmd[hwclock -w -u] faild! errno is %s\n",
+            strerror(errno));
+        return -1;
+    }
+    INFO_MSG("System time set successfully!\n");
+    return 0;
+}
+
+
+
+tt__DateTime* ServiceContext::get_DateTime(struct soap* soap, tm* time_info)
+{
+    return soap_new_req_tt__DateTime(
+               soap,
+               soap_new_req_tt__Time(
+                   soap,
+                   time_info->tm_hour,
+                   time_info->tm_min,
+                   time_info->tm_sec
+               ),
+               soap_new_req_tt__Date(
+                   soap,
+                   time_info->tm_year+1900,
+                   time_info->tm_mon+1,
+                   time_info->tm_mday
+               )
+           );
+}
+
+
+
+bool ServiceContext::set_tz_format(const char* new_val)
+{
+    std::istringstream ss(new_val);
+    unsigned int tmp_val;
+    ss >> tmp_val;
+
+
+    if( tmp_val >= TZ_CNT_FORMATS )
+    {
+        str_err = "tz_format is not supported";
+        return false;
+    }
+
+
+    tz_format = static_cast<TimeZoneForamt>(tmp_val);
+    return true;
+}
+
+
+
+std::string ServiceContext::getServerIpFromClientIp(uint32_t client_ip) const
+{
+    char server_ip[INET_ADDRSTRLEN];
+
+
+    if (eth_ifs.size() == 1)
+    {
+        eth_ifs[0].get_ip(server_ip);
+        return server_ip;
+    }
+
+    for(size_t i = 0; i < eth_ifs.size(); ++i)
+    {
+        uint32_t if_ip, if_mask;
+        eth_ifs[i].get_ip(&if_ip);
+        eth_ifs[i].get_mask(&if_mask);
+
+        if( (if_ip & if_mask) == (client_ip & if_mask) )
+        {
+            eth_ifs[i].get_ip(server_ip);
+            return server_ip;
+        }
+    }
+
+
+    return "127.0.0.1";  //localhost
+}
+
+
+
+std::string ServiceContext::getXAddr(struct soap *soap) const
+{
+    std::ostringstream os;
+
+    os << "http://" << getServerIpFromClientIp(htonl(soap->ip)) << ":" << port;
+
+    return os.str();
+}
+
+
+
+bool ServiceContext::add_profile(const StreamProfile &profile)
+{
+    if( !profile.is_valid() )
+    {
+        str_err = "profile has unset parameters";
+        return false;
+    }
+
+
+    if( profiles.find(profile.get_name()) != profiles.end() )
+    {
+        str_err = "profile: " + profile.get_name() +  " already exist";
+        return false;
+    }
+
+
+    profiles[profile.get_name()] = profile;
+    return true;
+}
+
+
+
+std::string ServiceContext::get_stream_uri(const std::string &profile_url, uint32_t client_ip) const
+{
+    std::string uri(profile_url);
+    std::string template_str("%s");
+
+
+    auto it = uri.find(template_str, 0);
+
+    if( it != std::string::npos )
+        uri.replace(it, template_str.size(), getServerIpFromClientIp(client_ip));
+
+
+    return uri;
+}
+
+
+
+tds__DeviceServiceCapabilities *ServiceContext::getDeviceServiceCapabilities(struct soap *soap)
+{
+    auto net_caps = soap_new_req_tds__NetworkCapabilities(soap);
+    if(net_caps)
+    {
+        net_caps->IPFilter            = soap_new_ptr(soap, false);
+        net_caps->ZeroConfiguration   = soap_new_ptr(soap, false);
+        net_caps->IPVersion6          = soap_new_ptr(soap, false);
+        net_caps->DynDNS              = soap_new_ptr(soap, false);
+        net_caps->Dot11Configuration  = soap_new_ptr(soap, false);
+        net_caps->Dot1XConfigurations = soap_new_ptr(soap, 0);
+        net_caps->HostnameFromDHCP    = soap_new_ptr(soap, false);
+        net_caps->NTP                 = soap_new_ptr(soap, 0);
+        net_caps->DHCPv6              = soap_new_ptr(soap, false);
+    }
+
+
+    auto sec_caps = soap_new_req_tds__SecurityCapabilities(soap);
+    if(sec_caps)
+    {
+        sec_caps->TLS1_x002e0          = soap_new_ptr(soap, false);
+        sec_caps->TLS1_x002e1          = soap_new_ptr(soap, false);
+        sec_caps->TLS1_x002e2          = soap_new_ptr(soap, false);
+        sec_caps->OnboardKeyGeneration = soap_new_ptr(soap, false);
+        sec_caps->AccessPolicyConfig   = soap_new_ptr(soap, false);
+        sec_caps->DefaultAccessPolicy  = soap_new_ptr(soap, false);
+        sec_caps->Dot1X                = soap_new_ptr(soap, false);
+        sec_caps->RemoteUserHandling   = soap_new_ptr(soap, false);
+        sec_caps->X_x002e509Token      = soap_new_ptr(soap, false);
+        sec_caps->SAMLToken            = soap_new_ptr(soap, false);
+        sec_caps->KerberosToken        = soap_new_ptr(soap, false);
+        sec_caps->UsernameToken        = soap_new_ptr(soap, false);
+        sec_caps->HttpDigest           = soap_new_ptr(soap, false);
+        sec_caps->RELToken             = soap_new_ptr(soap, false);
+        sec_caps->MaxUsers             = soap_new_ptr(soap, 0);
+        sec_caps->MaxUserNameLength    = soap_new_ptr(soap, 0);
+        sec_caps->MaxPasswordLength    = soap_new_ptr(soap, 0);
+    }
+
+
+    auto sys_caps = soap_new_req_tds__SystemCapabilities(soap);
+    if(sys_caps)
+    {
+        sys_caps->DiscoveryResolve       = soap_new_ptr(soap, true);
+        sys_caps->DiscoveryBye           = soap_new_ptr(soap, true);
+        sys_caps->RemoteDiscovery        = soap_new_ptr(soap, true);
+        sys_caps->SystemBackup           = soap_new_ptr(soap, false);
+        sys_caps->SystemLogging          = soap_new_ptr(soap, false);
+        sys_caps->FirmwareUpgrade        = soap_new_ptr(soap, false);
+        sys_caps->HttpFirmwareUpgrade    = soap_new_ptr(soap, false);
+        sys_caps->HttpSystemBackup       = soap_new_ptr(soap, false);
+        sys_caps->HttpSystemLogging      = soap_new_ptr(soap, false);
+        sys_caps->HttpSupportInformation = soap_new_ptr(soap, false);
+        sys_caps->StorageConfiguration   = soap_new_ptr(soap, false);
+    }
+
+
+    return soap_new_req_tds__DeviceServiceCapabilities(soap, net_caps, sec_caps, sys_caps);
+}
+
+
+
+trt__Capabilities *ServiceContext::getMediaServiceCapabilities(struct soap *soap)
+{
+    auto prof_caps = soap_new_req_trt__ProfileCapabilities(soap);
+    if(prof_caps)
+        prof_caps->MaximumNumberOfProfiles = soap_new_ptr(soap, 1);
+
+
+    auto str_caps = soap_new_req_trt__StreamingCapabilities(soap);
+    if(str_caps)
+    {
+        str_caps->RTPMulticast             = soap_new_ptr(soap, false);
+        str_caps->RTP_USCORETCP            = soap_new_ptr(soap, false);
+        str_caps->RTP_USCORERTSP_USCORETCP = soap_new_ptr(soap, true);
+    }
+
+
+    auto caps = soap_new_req_trt__Capabilities(soap, prof_caps, str_caps);
+    if(caps)
+    {
+        auto& profiles = get_profiles();
+        for( auto& p : profiles )
+        {
+            if (( !p.second.get_snapurl().empty() ) && ( caps->SnapshotUri == nullptr ))
+            {
+                caps->SnapshotUri = soap_new_ptr(soap, true);
+            }
+        }
+
+        caps->Rotation        = soap_new_ptr(soap, false);
+        caps->VideoSourceMode = soap_new_ptr(soap, false);
+        caps->OSD             = soap_new_ptr(soap, false);
+        caps->EXICompression  = soap_new_ptr(soap, false);
+    }
+
+
+    return caps;
+}
+
+tr2__Capabilities2* ServiceContext::getMedia2ServiceCapabilities(struct soap* soap) {
+    auto prof_caps = soap_new_req_tr2__ProfileCapabilities(soap);
+    if(prof_caps)
+        prof_caps->MaximumNumberOfProfiles = soap_new_ptr(soap, 1);
+
+    auto str_caps = soap_new_req_tr2__StreamingCapabilities(soap);
+    if(str_caps)
+    {
+        str_caps->RTPMulticast             = soap_new_ptr(soap, false);
+        str_caps->RTP_USCORERTSP_USCORETCP = soap_new_ptr(soap, true);
+        str_caps->RTSPStreaming = soap_new_ptr(soap, true);
+    }
+
+
+    auto media_caps = soap_new_req_tr2__MediaSigningCapabilities(soap);
+    if (media_caps) {
+        media_caps->MediaSigningSupported = soap_new_ptr(soap, false);
+    }
+
+
+    auto caps = soap_new_req_tr2__Capabilities2(soap, prof_caps, str_caps, media_caps);
+    if(caps)
+    {
+        // is use get_profiles???
+        auto& profiles = get_profiles();
+        for( auto& p : profiles )
+        {
+            if (( !p.second.get_snapurl().empty() ) && ( caps->SnapshotUri == nullptr ))
+            {
+                caps->SnapshotUri = soap_new_ptr(soap, true);
+            }
+        }
+
+        caps->Rotation        = soap_new_ptr(soap, false);
+        caps->VideoSourceMode = soap_new_ptr(soap, false);
+        caps->OSD             = soap_new_ptr(soap, false);
+        // caps->EXICompression  = soap_new_ptr(soap, false);
+    }
+
+
+    return caps;
+}
+
+
+
+tptz__Capabilities *ServiceContext::getPTZServiceCapabilities(struct soap *soap)
+{
+    auto caps = soap_new_req_tptz__Capabilities(soap);
+
+    return caps;
+}
+
+
+
+tt__DeviceCapabilities *ServiceContext::getDeviceCapabilities(struct soap *soap, const std::string &XAddr) const
+{
+    auto dev_caps = soap_new_req_tt__DeviceCapabilities(soap, XAddr);
+    if(!dev_caps)
+        return nullptr;
+
+    auto sys_caps = soap_new_tt__SystemCapabilities(soap);
+    if(sys_caps)
+    {
+        sys_caps->DiscoveryResolve = false;
+        sys_caps->DiscoveryBye     = false;
+        sys_caps->RemoteDiscovery  = false;
+        sys_caps->SystemBackup     = false;
+        sys_caps->SystemLogging    = false;
+        sys_caps->FirmwareUpgrade  = false;
+        sys_caps->SupportedVersions.push_back(soap_new_req_tt__OnvifVersion(soap, 2, 4));
+
+        dev_caps->System = sys_caps;
+    }
+
+
+    dev_caps->IO       = soap_new_req_tt__IOCapabilities(soap);
+    dev_caps->Network  = soap_new_req_tt__NetworkCapabilities(soap);
+    dev_caps->Security = soap_new_tt__SecurityCapabilities(soap);
+
+    return dev_caps;
+}
+
+
+
+tt__MediaCapabilities *ServiceContext::getMediaCapabilities(struct soap *soap, const std::string &XAddr) const
+{
+    auto str_caps = soap_new_req_tt__RealTimeStreamingCapabilities(soap);
+    if(str_caps)
+    {
+        str_caps->RTPMulticast             = soap_new_ptr(soap, false);
+        str_caps->RTP_USCORETCP            = soap_new_ptr(soap, false);
+        str_caps->RTP_USCORERTSP_USCORETCP = soap_new_ptr(soap, true);
+    }
+
+    return soap_new_req_tt__MediaCapabilities(soap, XAddr, str_caps);
+}
+
+
+
+tt__PTZCapabilities *ServiceContext::getPTZCapabilities(struct soap *soap, const std::string &XAddr) const
+{
+    if(ptz_node.enable)
+        return soap_new_req_tt__PTZCapabilities(soap, XAddr);
+
+    return nullptr;
+}
+
+
+
+tt__NetworkInterface *ServiceContext::getNetworkInterface(struct soap *soap, const Eth_Dev_Param &eth_param) const
+{
+    char tmp_buf[20] = {0};
+    eth_param.get_hwaddr(tmp_buf);
+    std::string HwAddress(tmp_buf);
+
+    tmp_buf[0] = 0;
+    eth_param.get_ip(tmp_buf);
+    std::string IPv4Address(tmp_buf);
+
+
+    auto net_if = soap_new_req_tt__NetworkInterface(soap, true, eth_param.dev_name());
+    if(!net_if)
+        return nullptr;
+
+    net_if->Info = soap_new_req_tt__NetworkInterfaceInfo(soap, HwAddress);
+    if(net_if->Info)
+        net_if->Info->Name = soap_new_std_string(soap, eth_param.dev_name());
+
+
+    auto IPv4_prefix = soap_new_req_tt__PrefixedIPv4Address(soap, IPv4Address, eth_param.get_mask_prefix());
+    auto IPv4_config = soap_new_req_tt__IPv4Configuration(soap, false);
+    if(IPv4_config && IPv4_prefix)
+        IPv4_config->Manual.push_back(IPv4_prefix);
+
+
+    net_if->IPv4 = soap_new_req_tt__IPv4NetworkInterface(soap, true, IPv4_config);
+
+
+    return net_if;
+}
+
+const std::pair<std::string, int>& ServiceContext::getPasswordAndLevel(std::string username) {
+    // if (user_info.empty()) { /* Lazy loading */
+    //     /* Load data from the database */
+    //     char* str = dbserver_system_get((char *)TABLE_SYSTEM_USER);
+    //     nlohmann::json user_data = nlohmann::json::parse(str).at("jData");
+    //     char buffer[255] = { 0 };
+    //     for (auto &x : nlohmann::json::iterator_wrapper(user_data)) {
+    //         std::string db_name = x.value().at("sUserName");
+    //         std::string db_password = x.value().at("sPassword");
+    //         int auth = x.value().at("iUserLevel");
+
+    //         if (db_password.length() >= 255) {
+    //             INFO_MSG("username is %s, password is long too!\n", db_name.c_str());
+    //             continue;
+    //         }
+    //         soap_base642s(soap, db_password.c_str(), buffer, 255, nullptr);
+    //         user_info.insert(std::make_pair(
+    //             db_name,
+    //             std::make_pair(std::string(buffer), auth)
+    //         ));
+    //     }
+    //     /* sentinel */
+    //     user_info.insert(std::make_pair(
+    //         "sentinel",
+    //         std::make_pair("", -1)
+    //     ));
+    //     /* cache ok! */
+    //     for (auto &it : user_info) {
+    //         INFO_MSG("username: %s, password: %s, level: %d\n", 
+    //             it.first.c_str(), it.second.first.c_str(), it.second.second);
+    //     }
+    // }
+
+    // const auto& res = user_info.find(username);
+
+    // if (res != user_info.end()) {
+    //     return res->second;
+    // } else {
+    //     /* not found */
+    //     return user_info["sentinel"];
+    // }
+}
+
+// int ServiceContext::syncDBConfig() {
+//     INFO_MSG("SyncDB...\n");
+
+//     /* sync device infomation*/
+//     syncDeviceInfo();
+
+//     /* sync scopes */
+//     syncScopes();
+
+//     /* sync video table */
+//     syncVideo();
+//     return 0;
+// }
+
+// int ServiceContext::syncDeviceInfo() {
+//     /* Get new info */
+//     char *str = dbserver_system_get((char *)TABLE_SYSTEM_DEVICE_INFO);
+//     nlohmann::json content = nlohmann::json::parse(str).at("jData");
+//     std::map< std::string, std::string* > name2val = {
+//         {"manufacturer", &manufacturer},
+//         {"model", &model},
+//         {"firmwareVersion", &firmware_version},
+//         {"serialNumber", &serial_number},
+//         {"hardwareId", &hardware_id}
+//     };
+
+//     for (auto &x : nlohmann::json::iterator_wrapper(content)) {
+//         std::string name = x.value().at(ONVIF_SRVD_DB_SYS_DEVINFO_NAME);
+//         std::string value = x.value().at(ONVIF_SRVD_DB_SYS_DEVINFO_VLAUE);
+//         if (name2val.find(name) == name2val.end()) {
+//             continue;
+//         }
+
+//         *name2val[name] = value;
+//     }
+
+//     return 0;
+// }
+
+// int ServiceContext::syncScopes() {
+//     /* Get new info */
+//     char *str = dbserver_system_get((char *)TABLE_SYSTEM_SCOPES);
+//     nlohmann::json content = nlohmann::json::parse(str).at("jData");
+
+//     scopes.clear();
+//     for (auto &x : nlohmann::json::iterator_wrapper(content)) {
+//         std::string scope = x.value().at(ONVIF_SRVD_DB_SYSTEM_SCOPES_SCOPE_ITEM);
+//         int def = x.value().at(ONVIF_SRVD_DB_SYSTEM_SCOPES_SCOPE_DEF);
+
+//         UNUSED(def);
+
+//         if(scope.find("audio") != std::string::npos) {
+//             /* skip audio. */
+//             continue;
+//         }
+//         // if (scope == "onvif://www.onvif.org/Profile/S") {
+//         //     INFO_MSG("S scop is replace to Profile/T\n");
+//         //     scope = "onvif://www.onvif.org/Profile/T";
+//         // }
+//         scopes.push_back(scope);
+//     }
+
+//     return 0;
+// }
+
+// int ServiceContext::syncVideo() {
+//     /* Get new info */
+//     char *str = dbserver_system_get((char *)TABLE_VIDEO);
+//     nlohmann::json content = nlohmann::json::parse(str).at("jData");
+
+//     INFO_MSG("get video db string: %s\n", str);
+
+//     for (auto &x : nlohmann::json::iterator_wrapper(content)) {
+//         std::string stream_type = x.value().at(ONVIF_SRVD_DB_VIDEO_STREAM_TYPE);
+//         std::string codec = x.value().at(ONVIF_SRVD_DB_VIDEO_OUTPUT_DATA_TYPE);
+
+//         std::map<std::string, StreamProfile>::iterator it = profiles.end();
+
+//         if (stream_type == "mainStream") {
+//             it = profiles.find(STREAM_TYPE_ULTRA_WIDE_SPECTRUM);
+//         } else if (stream_type == "subStream") {
+//             it = profiles.find(STREAM_TYPE_DUAL_SPECTRUM_STR);
+//         } else {
+//             continue;
+//         }
+
+//         if (it != profiles.cend()) {
+//             if (codec == "H.264") {
+//                 DEBUG_MSG("%s codec transfer to %s\n", stream_type.c_str(),
+//                     MEDIA_CUSTOM_CODEC_STR_H264);
+//                 it->second.set_type(MEDIA_CUSTOM_CODEC_STR_H264);
+//             } else if (codec == "H.265") {
+//                 DEBUG_MSG("%s codec transfer to %s\n", stream_type.c_str(),
+//                     MEDIA_CUSTOM_CODEC_STR_H265);
+//                 it->second.set_type(MEDIA_CUSTOM_CODEC_STR_H265);
+//             }
+//         }
+//     }
+//     return 0;
+// }
+
+
+// ------------------------------- StreamProfile -------------------------------
+
+int StreamProfile::get_type(void) const {
+    std::map<int, int> enc_to_media = {
+        {static_cast<int>(VideoEncoding::JPEG), static_cast<int>(tt__VideoEncoding::JPEG)},
+        {static_cast<int>(VideoEncoding::MPEG4), static_cast<int>(tt__VideoEncoding::MPEG4)},
+        {static_cast<int>(VideoEncoding::H264), static_cast<int>(tt__VideoEncoding::H264)}
+    };
+
+    if (enc_to_media.find(type) == enc_to_media.end()) {
+        ERROR_MSG("StreamProfile, invalid type[%d]\n", type);
+        return -1;
+    }
+    return enc_to_media[type];
+}
+
+std::string StreamProfile::get_type2(void) const {
+    std::map<int, std::string> enc_to_media2 = {
+        {static_cast<int>(VideoEncoding::JPEG), MEDIA2_CODEC_STR_JPEG},
+        {static_cast<int>(VideoEncoding::H264), MEDIA2_CODEC_STR_H264},
+        {static_cast<int>(VideoEncoding::H265), MEDIA2_CODEC_STR_H265},
+        {static_cast<int>(VideoEncoding::MPV4_ES), MEDIA2_CODEC_STR_MPV4_ES}
+    };
+
+    if (enc_to_media2.find(type) == enc_to_media2.end()) {
+        ERROR_MSG("StreamProfile, invalid type[%d]\n", type);
+        return "";
+    }
+    return enc_to_media2[type];
+}
+
+
+tt__VideoSourceConfiguration* StreamProfile::get_video_src_cnf(struct soap *soap) const
+{
+    auto src_cfg = soap_new_tt__VideoSourceConfiguration(soap);
+
+    if(src_cfg)
+    {
+        src_cfg->UseCount    = 1;
+        src_cfg->Name        = name;
+        src_cfg->token       = name;
+        src_cfg->SourceToken = name;
+        src_cfg->Bounds      = soap_new_req_tt__IntRectangle(soap, 0, 0, width, height);
+    }
+
+    return src_cfg;
+}
+
+
+
+tt__VideoEncoderConfiguration* StreamProfile::get_video_enc_cfg(struct soap *soap) const
+{
+    if (get_type() < 0) return nullptr;
+    auto enc_cfg = soap_new_tt__VideoEncoderConfiguration(soap);
+
+    if(enc_cfg)
+    {
+        enc_cfg->soap_default(soap);
+        enc_cfg->UseCount           = 1;
+        enc_cfg->Name               = name;
+        enc_cfg->token              = name;
+        enc_cfg->Resolution         = soap_new_req_tt__VideoResolution(soap, width, height);
+        enc_cfg->RateControl        = soap_new_req_tt__VideoRateControl(soap, 0, 0, 0);
+        enc_cfg->Encoding           = static_cast<tt__VideoEncoding>(get_type());
+        enc_cfg->Multicast          = soap_new_tt__MulticastConfiguration(soap);
+        if(enc_cfg->Multicast)
+        {
+            enc_cfg->Multicast->soap_default(soap);
+            enc_cfg->Multicast->Address = soap_new_req_tt__IPAddress(soap, tt__IPType::IPv4);
+        }
+    }
+
+    return enc_cfg;
+}
+
+tt__VideoEncoder2Configuration* StreamProfile::get_video_enc2_cfg(struct soap *soap) const {
+    auto enc2_cfg = soap_new_tt__VideoEncoder2Configuration(soap);
+
+    if(enc2_cfg)
+    {
+        enc2_cfg->soap_default(soap);
+        enc2_cfg->UseCount           = 1;
+        enc2_cfg->Name               = name;
+        enc2_cfg->token              = name;
+        enc2_cfg->Resolution         = soap_new_req_tt__VideoResolution2(soap, width, height);
+        enc2_cfg->RateControl        = soap_new_req_tt__VideoRateControl2(soap, 0, 0);
+        enc2_cfg->Encoding           = get_type2();
+        enc2_cfg->Multicast          = soap_new_tt__MulticastConfiguration(soap);
+        if(enc2_cfg->Multicast)
+        {
+            enc2_cfg->Multicast->soap_default(soap);
+            enc2_cfg->Multicast->Address = soap_new_req_tt__IPAddress(soap, tt__IPType::IPv4);
+        }
+    }
+
+    return enc2_cfg;
+}
+
+
+
+tt__PTZConfiguration* StreamProfile::get_ptz_cfg(struct soap *soap) const
+{
+    auto ptz_cfg = soap_new_tt__PTZConfiguration(soap);
+    if(!ptz_cfg)
+        return nullptr;
+
+
+    ptz_cfg->soap_default(soap);
+    ptz_cfg->Name      = "PTZ";
+    ptz_cfg->token     = "PTZToken";
+    ptz_cfg->NodeToken = "PTZNodeToken";
+
+    ptz_cfg->DefaultAbsolutePantTiltPositionSpace   = soap_new_std_string(soap, "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace");
+    ptz_cfg->DefaultAbsoluteZoomPositionSpace       = soap_new_std_string(soap, "http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace");
+    ptz_cfg->DefaultRelativePanTiltTranslationSpace = soap_new_std_string(soap, "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace");
+    ptz_cfg->DefaultRelativeZoomTranslationSpace    = soap_new_std_string(soap, "http://www.onvif.org/ver10/tptz/ZoomSpaces/TranslationGenericSpace");
+    ptz_cfg->DefaultContinuousPanTiltVelocitySpace  = soap_new_std_string(soap, "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace");
+    ptz_cfg->DefaultContinuousZoomVelocitySpace     = soap_new_std_string(soap, "http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace");
+
+    auto pan_tilt              = soap_new_req_tt__Vector2D(soap, 0.1f, 0.1f);
+    auto zoom                  = soap_new_req_tt__Vector1D(soap, 1.0f);
+    ptz_cfg->DefaultPTZSpeed   = soap_new_set_tt__PTZSpeed(soap, pan_tilt, zoom);
+
+    ptz_cfg->DefaultPTZTimeout = soap_new_ptr(soap, (LONG64)1000);
+    ptz_cfg->PanTiltLimits     = get_ptz_pan_tilt_limits(soap);
+    ptz_cfg->ZoomLimits        = get_ptz_zoom_limits(soap);
+
+
+    return ptz_cfg;
+}
+
+
+
+tt__PanTiltLimits *StreamProfile::get_ptz_pan_tilt_limits(struct soap *soap) const
+{
+    auto URI    = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace";
+    auto XRange = soap_new_req_tt__FloatRange(soap, -INFINITY, INFINITY);
+    auto YRange = soap_new_req_tt__FloatRange(soap, -INFINITY, INFINITY);
+    auto Range  = soap_new_req_tt__Space2DDescription(soap, URI, XRange, YRange);
+
+    return soap_new_req_tt__PanTiltLimits(soap, Range);
+}
+
+
+
+tt__ZoomLimits *StreamProfile::get_ptz_zoom_limits(struct soap *soap) const
+{
+    auto URI    = "http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace";
+    auto XRange = soap_new_req_tt__FloatRange(soap, -INFINITY, INFINITY);
+    auto Range  = soap_new_req_tt__Space1DDescription(soap, URI, XRange);
+
+    return soap_new_req_tt__ZoomLimits(soap, Range);
+}
+
+
+
+tt__Profile* StreamProfile::get_profile(struct soap *soap) const
+{
+    auto ctx     = (ServiceContext*)soap->user;
+    auto profile = soap_new_tt__Profile(soap);
+
+    if(!profile)
+        return nullptr;
+
+    profile->soap_default(soap);
+    profile->Name  = name;
+    profile->token = name;
+    profile->fixed = soap_new_ptr(soap, true);
+
+    profile->VideoSourceConfiguration  = get_video_src_cnf(soap);
+    profile->VideoEncoderConfiguration = get_video_enc_cfg(soap);
+    if (ctx->get_ptz_node()->enable)
+    {
+        profile->PTZConfiguration = get_ptz_cfg(soap);
+    }
+
+    return profile;
+}
+
+// for media2
+tr2__MediaProfile* StreamProfile::get_all_media_profile(struct soap *soap) const {
+    auto ctx     = (ServiceContext*)soap->user;
+    auto profile = soap_new_tr2__MediaProfile(soap);
+
+    if(!profile)
+        return nullptr;
+
+    profile->soap_default(soap);
+    profile->Name  = name;
+    profile->token = name;
+    profile->fixed = soap_new_ptr(soap, true);
+
+
+    auto confs = soap_new_tr2__ConfigurationSet(soap);
+
+    if (confs) {
+        confs->VideoSource = get_video_src_cnf(soap);
+        confs->VideoEncoder = get_video_enc2_cfg(soap);
+        if (ctx->get_ptz_node()->enable) {
+            confs->PTZ = get_ptz_cfg(soap);
+        }
+        profile->Configurations = confs;
+    }
+
+    return profile;
+}
+
+// for media2
+tr2__MediaProfile* StreamProfile::get_media_profile(struct soap *soap, const std::vector<std::string>& types) const {
+    auto ctx     = (ServiceContext*)soap->user;
+    auto profile = soap_new_tr2__MediaProfile(soap);
+
+    if(!profile)
+        return nullptr;
+
+    profile->soap_default(soap);
+    profile->Name  = name;
+    profile->token = name;
+    profile->fixed = soap_new_ptr(soap, true);
+
+    if (!types.empty()) {
+        auto confs = soap_new_tr2__ConfigurationSet(soap);
+    
+        for (auto it : types) {
+            if (it == MEDIA2_CFG_STR_VIDEOSOURCE) {
+                confs->VideoSource = get_video_src_cnf(soap);
+            } else if (it == MEDIA2_CFG_STR_VIDEOENCODER) {
+                confs->VideoEncoder = get_video_enc2_cfg(soap);
+            } else if (it == MEDIA2_CFG_STR_PTZ) {
+                if (ctx->get_ptz_node()->enable)
+                {
+                    confs->PTZ = get_ptz_cfg(soap);
+                }
+            } else {
+                ERROR_MSG("not support configure type.\n");
+            }
+        }
+        profile->Configurations = confs;
+    }
+
+
+    return profile;
+}
+
+
+
+tt__VideoSource* StreamProfile::get_video_src(soap *soap) const
+{
+    auto video_src = soap_new_tt__VideoSource(soap);
+    if(!video_src)
+        return nullptr;
+
+    video_src->soap_default(soap);
+    video_src->token      = name;
+    video_src->Framerate  = 25;
+    video_src->Resolution = soap_new_req_tt__VideoResolution(soap, width, height);
+    video_src->Imaging    = soap_new_req_tt__ImagingSettings(soap);
+
+    return video_src;
+}
+
+
+
+bool StreamProfile::set_name(const char *new_val)
+{
+    if(!new_val)
+    {
+        str_err = "Name is empty";
+        return false;
+    }
+
+
+    name = new_val;
+    return true;
+}
+
+
+
+bool StreamProfile::set_width(const char *new_val)
+{
+
+    std::istringstream ss(new_val);
+    int tmp_val;
+    ss >> tmp_val;
+
+
+    if( (tmp_val < 100) || (tmp_val >= 10000) )
+    {
+        str_err = "width is bad, correct range: 100-10000";
+        return false;
+    }
+
+
+    width = tmp_val;
+    return true;
+}
+
+
+
+bool StreamProfile::set_height(const char *new_val)
+{
+    std::istringstream ss(new_val);
+    int tmp_val;
+    ss >> tmp_val;
+
+
+    if( (tmp_val < 100) || (tmp_val >= 10000) )
+    {
+        str_err = "height is bad, correct range: 100-10000";
+        return false;
+    }
+
+
+    height = tmp_val;
+    return true;
+}
+
+
+
+bool StreamProfile::set_url(const char *new_val)
+{
+    if(!new_val)
+    {
+        str_err = "URL is empty";
+        return false;
+    }
+
+
+    url = new_val;
+    return true;
+}
+
+
+
+bool StreamProfile::set_snapurl(const char *new_val)
+{
+    if(!new_val)
+    {
+        str_err = "URL is empty";
+        return false;
+    }
+
+
+    snapurl = new_val;
+    return true;
+}
+
+
+
+bool StreamProfile::set_type(const char *new_val)
+{
+    std::string new_type(new_val);
+
+
+    if( new_type == MEDIA_CUSTOM_CODEC_STR_JPEG )
+        type = static_cast<int>(VideoEncoding::JPEG);
+    else if( new_type == MEDIA_CUSTOM_CODEC_STR_MPEG4 )
+        type = static_cast<int>(VideoEncoding::MPEG4);
+    else if( new_type == MEDIA_CUSTOM_CODEC_STR_H264 )
+        type = static_cast<int>(VideoEncoding::H264);
+    else if (new_type == MEDIA_CUSTOM_CODEC_STR_H265)
+        type = static_cast<int>(VideoEncoding::H265);
+    else if ( new_type == MEDIA_CUSTOM_CODEC_STR_MPV4_ES) {
+        type = static_cast<int>(VideoEncoding::MPV4_ES);
+    } else {
+        str_err = "type dont support";
+        return false;
+    }
+
+
+    return true;
+}
+
+
+
+void StreamProfile::clear()
+{
+    name.clear();
+    url.clear();
+    snapurl.clear();
+
+    width  = -1;
+    height = -1;
+    type   = -1;
+}
+
+
+
+bool StreamProfile::is_valid() const
+{
+    return ( !name.empty()  &&
+             !url.empty()   &&
+             (width  != -1) &&
+             (height != -1) &&
+             (type   != -1)
+           );
+}
+
+
+
+
+// ------------------------------- PTZNode -------------------------------
+
+
+
+
+void PTZNode::clear()
+{
+    enable = false;
+
+    move_left.clear();
+    move_right.clear();
+    move_up.clear();
+    move_down.clear();
+    move_stop.clear();
+    move_preset.clear();
+}
+
+
+
+bool PTZNode::set_str_value(const char* new_val, std::string& value)
+{
+    if(!new_val)
+    {
+        str_err = "Process is empty";
+        return false;
+    }
+
+
+    value = new_val;
+    return true;
+}
